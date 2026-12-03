@@ -38,6 +38,13 @@
  * acquire takes a buffer that is neither on screen, nor waiting for its flip
  * to show, nor held by an application, the one flipped longest ago, and waits
  * for a flip or a vblank when none is.
+ *
+ * HDR10: a title that gives VideoOut's pixel format for 10-bit BT.2100 PQ
+ * buffers (wsi_videoout_set_hdr10: the value is not in the public headers, so
+ * the title supplies it) is also offered that four-byte format in
+ * VK_COLOR_SPACE_HDR10_ST2084_EXT. A swapchain in it gets its own set of
+ * buffers, registered with that pixel format (same size, tiles and indices as
+ * an SDR set); the system shows it as HDR where its output is HDR.
  */
 
 #include <assert.h>
@@ -259,6 +266,8 @@ struct wsi_videoout_output {
     * were registered; set i's buffers are indices i * VIDEOOUT_BUFFERS on. */
    struct wsi_videoout_set {
       const struct wsi_videoout_size *size;
+      /* VideoOut's pixel format of its buffers: SDR, or the title's HDR10 one. */
+      uint64_t pixel_format;
       uint8_t *buffers;
    } sets[VIDEOOUT_SIZES];
    uint32_t set_count;
@@ -289,6 +298,11 @@ static once_flag videoout_once = ONCE_FLAG_INIT;
 /* sceVideoOutSetFlipRate's rate for the output: a flip shows for at least
  * rate + 1 vblanks. Under the output's lock. */
 static int videoout_flip_rate;
+/* HDR10 (wsi_videoout_set_hdr10): the title's VideoOut pixel format for 10-bit
+ * BT.2100 PQ buffers and the Vulkan format laid out as it; 0 and
+ * VK_FORMAT_UNDEFINED until a title gives them. Under the output's lock. */
+static uint64_t videoout_hdr10_pixel_format;
+static VkFormat videoout_hdr10_format = VK_FORMAT_UNDEFINED;
 
 static void
 videoout_output_init_once(void)
@@ -432,6 +446,39 @@ wsi_videoout_set_flip_rate(int rate)
    return result;
 }
 
+PUBLIC int wsi_videoout_set_hdr10(VkFormat format, uint64_t pixel_format);
+
+/* HDR10 output for the title: `pixel_format` is VideoOut's pixel format for
+ * 10-bit BT.2100 PQ buffers laid out as `format` (a four-byte 2:10:10:10
+ * format). From then on the surface also offers `format` in
+ * VK_COLOR_SPACE_HDR10_ST2084_EXT. Returns 0, or -1 for a format it does not
+ * take; 0 for `pixel_format` takes HDR10 away again. */
+PUBLIC int
+wsi_videoout_set_hdr10(VkFormat format, uint64_t pixel_format)
+{
+   if (pixel_format != 0 && format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+       format != VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+      return -1;
+   call_once(&videoout_once, videoout_output_init_once);
+   mtx_lock(&videoout_output.lock);
+   videoout_hdr10_pixel_format = pixel_format;
+   videoout_hdr10_format = pixel_format != 0 ? format : VK_FORMAT_UNDEFINED;
+   mtx_unlock(&videoout_output.lock);
+   fprintf(stderr, "wsi/videoout: HDR10 %s\n", pixel_format != 0 ? "offered" : "not offered");
+   return 0;
+}
+
+/* The HDR10 format offered, VK_FORMAT_UNDEFINED when none. */
+static VkFormat
+videoout_hdr10_offered(void)
+{
+   call_once(&videoout_once, videoout_output_init_once);
+   mtx_lock(&videoout_output.lock);
+   const VkFormat format = videoout_hdr10_format;
+   mtx_unlock(&videoout_output.lock);
+   return format;
+}
+
 static void
 videoout_settle_modes(void)
 {
@@ -444,17 +491,25 @@ videoout_settle_modes(void)
    mtx_unlock(&videoout_output.lock);
 }
 
-/* The set of buffers of a size, cleared and registered the first time a
- * swapchain of that size is made, and kept. Under lock. */
+/* The set of buffers of a size and pixel format, cleared and registered the
+ * first time a swapchain of that size and format is made, and kept. Under
+ * lock. */
 static VkResult
-videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_videoout_set **set_out)
+videoout_register_locked(const struct wsi_videoout_size *size, uint64_t pixel_format,
+                         const struct wsi_videoout_set **set_out)
 {
    struct wsi_videoout_output *out = &videoout_output;
    for (uint32_t i = 0; i < out->set_count; i++) {
-      if (out->sets[i].size == size) {
+      if (out->sets[i].size == size && out->sets[i].pixel_format == pixel_format) {
          *set_out = &out->sets[i];
          return VK_SUCCESS;
       }
+   }
+   if (out->set_count == ARRAY_SIZE(out->sets)) {
+      /* VideoOut refused a fourth set (the comment above). */
+      fprintf(stderr, "wsi/videoout: no room for another set of %ux%u framebuffers (%u sets)\n",
+              size->extent.width, size->extent.height, out->set_count);
+      return VK_ERROR_INITIALIZATION_FAILED;
    }
    if (!videoout_open_locked())
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -492,8 +547,8 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
    for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * size->buffer_bytes};
    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
-   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
-                                  PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width, size->extent.height, 0, 0, 0);
+   sceVideoOutSetBufferAttribute2(attribute, pixel_format, PS5_VIDEO_OUT_TILING_64KB_R_X, size->extent.width,
+                                  size->extent.height, 0, 0, 0);
    if (result == 0)
       result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)index, (int32_t)(index * VIDEOOUT_BUFFERS),
                                            registered, VIDEOOUT_BUFFERS, attribute, 0, NULL);
@@ -503,9 +558,10 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
       /* The memory stays: VideoOut may hold a buffer it was given. */
       return VK_ERROR_INITIALIZATION_FAILED;
    }
-   fprintf(stderr, "wsi/videoout: %ux%u framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
-           size->extent.height, index, index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
-   out->sets[index] = (struct wsi_videoout_set){.size = size, .buffers = buffers};
+   fprintf(stderr, "wsi/videoout: %ux%u %s framebuffers registered as set %u, buffers %u-%u\n", size->extent.width,
+           size->extent.height, pixel_format == PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR ? "SDR" : "HDR10", index,
+           index * VIDEOOUT_BUFFERS, index * VIDEOOUT_BUFFERS + VIDEOOUT_BUFFERS - 1);
+   out->sets[index] = (struct wsi_videoout_set){.size = size, .pixel_format = pixel_format, .buffers = buffers};
    out->set_count = index + 1;
    *set_out = &out->sets[index];
    return VK_SUCCESS;
@@ -852,6 +908,14 @@ videoout_surface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_d
          f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
       }
    }
+   const VkFormat hdr10 = videoout_hdr10_offered();
+   if (hdr10 != VK_FORMAT_UNDEFINED) {
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f)
+      {
+         f->format = hdr10;
+         f->colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+      }
+   }
    return vk_outarray_status(&out);
 }
 
@@ -866,6 +930,15 @@ videoout_surface_get_formats2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_
          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
          f->surfaceFormat.format = videoout_formats[i];
          f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      }
+   }
+   const VkFormat hdr10 = videoout_hdr10_offered();
+   if (hdr10 != VK_FORMAT_UNDEFINED) {
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f)
+      {
+         assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+         f->surfaceFormat.format = hdr10;
+         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
       }
    }
    return vk_outarray_status(&out);
@@ -1149,7 +1222,18 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
 
    const struct wsi_videoout_set *set = NULL;
    mtx_lock(&out->lock);
-   VkResult result = videoout_register_locked(mode->size, &set);
+   /* HDR10 buffers for a swapchain in the ST 2084 colour space and the format
+    * the title gave; SDR ones otherwise. */
+   uint64_t pixel_format = PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR;
+   VkResult result = VK_SUCCESS;
+   if (pCreateInfo->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+      if (videoout_hdr10_pixel_format != 0 && pCreateInfo->imageFormat == videoout_hdr10_format)
+         pixel_format = videoout_hdr10_pixel_format;
+      else
+         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   if (result == VK_SUCCESS)
+      result = videoout_register_locked(mode->size, pixel_format, &set);
    if (result == VK_SUCCESS && out->current && out->current != (struct wsi_videoout_swapchain *)
                                                  wsi_swapchain_from_handle(pCreateInfo->oldSwapchain))
       result = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
